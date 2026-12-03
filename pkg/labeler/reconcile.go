@@ -14,12 +14,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud"
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud/metadata"
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/disk"
-	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/utils/ttlcache"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,23 +36,7 @@ type Reconciler struct {
 	RegionID   string
 	NodeLister corev1listers.NodeLister
 	Queue      workqueue.TypedRateLimitingInterface[string]
-
-	instanceTypeCache *ttlcache.TTLCache[string, diskQuantities]
-	nodeTypeCache     *ttlcache.TTLCache[string, int32]
-	diskTypesCache    *ttlcache.TTLCache[diskTypeCacheKey, []string]
-}
-
-type diskTypeCacheKey struct {
-	instanceType string
-	zoneID       string
-}
-
-// diskQuantities holds the per-instance-type disk attach limits. Both values are
-// per-type and safe to cache. highDensity is 0 when the type does not support
-// HighDensityDisk mode or the feature gate is off.
-type diskQuantities struct {
-	normal      int32
-	highDensity int32
+	Resolver   *disk.NodeInfoResolver
 }
 
 func (r *Reconciler) enqueue(obj any) {
@@ -114,7 +96,7 @@ func (r *Reconciler) reconcile(ctx context.Context, logger klog.Logger, nodeName
 		return nil
 	}
 
-	m := metadata.NewMetadata()
+	m := metadata.NewEmptyMetadata()
 	m.AddKubernetesNode(node)
 	m.EnableEFLO(r.EFLO)
 	m.EnableOpenAPI(r.ECS)
@@ -133,21 +115,18 @@ func (r *Reconciler) reconcile(ctx context.Context, logger klog.Logger, nodeName
 	if mkErr != nil && !errors.Is(mkErr, metadata.ErrUnknownMetadataKey) {
 		return fmt.Errorf("determine machine kind for %s: %w", nodeName, mkErr)
 	}
-
-	var diskQuantity int32
-	var diskTypes []string
 	switch machineKind {
-	case metadata.MachineKindLingjun:
-		diskQuantity, diskTypes, err = r.resolveLingjun(ctx, mp)
-	case metadata.MachineKindECS:
-		diskQuantity, diskTypes, err = r.resolveECS(ctx, mp)
+	case metadata.MachineKindECS, metadata.MachineKindLingjun:
 	default:
 		logger.V(3).Info("skip unknown machine kind", "kind", machineKind)
 		return nil
 	}
+
+	info, err := r.Resolver.Resolve(ctx, mp)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve node info of %s: %w", instanceID, err)
 	}
+	diskQuantity, diskTypes := info.Quantity, info.DiskTypes
 
 	attachedDisks, err := disk.GetAttachedCloudDisks(ctx, r.ECS, instanceID, r.RegionID)
 	if err != nil {
@@ -178,84 +157,4 @@ func (r *Reconciler) reconcile(ctx context.Context, logger klog.Logger, nodeName
 		"diskTypes", diskTypes,
 	)
 	return nil
-}
-
-func (r *Reconciler) resolveECS(ctx context.Context, mp metadata.MetadataProvider) (int32, []string, error) {
-	instanceType, err := mp.Get(metadata.InstanceType)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	quantities, err := r.resolveDiskQuantities(ctx, mp, instanceType)
-	if err != nil {
-		return 0, nil, fmt.Errorf("get disk quantity for %s: %w", instanceType, err)
-	}
-	diskQuantity := quantities.normal
-	if quantities.highDensity > quantities.normal {
-		// The type supports HighDensityDisk mode. Whether it is actually enabled is
-		// per-instance, so query the flag per node (uncached).
-		hd, err := mp.IsHighDensityMode()
-		if err != nil {
-			return 0, nil, fmt.Errorf("check high density mode for %s: %w", instanceType, err)
-		}
-		if hd {
-			diskQuantity = quantities.highDensity
-		}
-	}
-
-	zoneID, err := mp.Get(metadata.ZoneID)
-	if err != nil {
-		return 0, nil, err
-	}
-	diskTypes, err := r.getDiskTypes(ctx, instanceType, zoneID)
-	if err != nil {
-		return 0, nil, fmt.Errorf("get disk types for %s/%s: %w", instanceType, zoneID, err)
-	}
-
-	return diskQuantity, diskTypes, nil
-}
-
-func (r *Reconciler) resolveLingjun(ctx context.Context, mp metadata.MetadataProvider) (int32, []string, error) {
-	nodeType, err := mp.Get(metadata.LingjunNodeType)
-	if err != nil {
-		return 0, nil, fmt.Errorf("get nodeType for Lingjun node: %w", err)
-	}
-
-	diskQuantity, err := r.resolveLingjunDiskQuantity(ctx, mp, nodeType)
-	if err != nil {
-		return 0, nil, fmt.Errorf("get disk quantity for Lingjun node: %w", err)
-	}
-
-	diskTypes := disk.ParseLingjunNodeDiskTypes(os.Getenv("EBS_CATEGORY_LINGJUN_SUPPORTED"))
-	return diskQuantity, diskTypes, nil
-}
-
-// resolveDiskQuantities returns the cached per-type disk quantities for instanceType,
-// computing them via nm on a cache miss.
-func (r *Reconciler) resolveDiskQuantities(ctx context.Context, nm metadata.MetadataProvider, instanceType string) (diskQuantities, error) {
-	return r.instanceTypeCache.Get(ctx, instanceType, func() (diskQuantities, error) {
-		normal, err := nm.DiskQuantity()
-		if err != nil {
-			return diskQuantities{}, err
-		}
-		highDensity, err := nm.DiskQuantityHighDensity()
-		if err != nil && !errors.Is(err, metadata.ErrUnknownMetadataKey) {
-			return diskQuantities{}, err
-		}
-		return diskQuantities{normal: normal, highDensity: highDensity}, nil
-	})
-}
-
-func (r *Reconciler) getDiskTypes(ctx context.Context, instanceType, zoneID string) ([]string, error) {
-	return r.diskTypesCache.Get(ctx, diskTypeCacheKey{instanceType, zoneID}, func() ([]string, error) {
-		return disk.GetAvailableDiskTypes(ctx, r.ECS, instanceType, zoneID, r.RegionID)
-	})
-}
-
-// resolveLingjunDiskQuantity returns the cached disk quantity for a Lingjun nodeType,
-// computing it via mp.DiskQuantity() if not cached.
-func (r *Reconciler) resolveLingjunDiskQuantity(ctx context.Context, mp metadata.MetadataProvider, nodeType string) (int32, error) {
-	return r.nodeTypeCache.Get(ctx, nodeType, func() (int32, error) {
-		return mp.DiskQuantity()
-	})
 }

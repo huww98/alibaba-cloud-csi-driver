@@ -21,17 +21,25 @@ package disk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	ecs "github.com/aliyun/alibaba-cloud-sdk-go/services/ecs"
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/golang/mock/gomock"
+	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud"
+	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/features"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2/ktesting"
 )
 
@@ -157,4 +165,53 @@ func TestUpdatePVDiskType(t *testing.T) {
 
 		require.NoError(t, cs.updatePVDiskType(ctx, "d-x", pvName, ModifyParameters{Category: "cloud_auto"}))
 	})
+}
+
+func TestControllerGetCapabilities(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("node info from controller=%v", enabled), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, features.FunctionalMutableFeatureGate, features.DiskNodeInfoFromController, enabled)
+
+			cs := &controllerServer{}
+			resp, err := cs.ControllerGetCapabilities(t.Context(), &csi.ControllerGetCapabilitiesRequest{})
+			require.NoError(t, err)
+
+			types := map[csi.ControllerServiceCapability_RPC_Type]bool{}
+			for _, capability := range resp.Capabilities {
+				types[capability.GetRpc().GetType()] = true
+			}
+			assert.Equal(t, enabled, types[csi.ControllerServiceCapability_RPC_GET_NODE_INFO], "GET_NODE_INFO should follow the feature gate")
+			assert.True(t, types[csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME], "PUBLISH_UNPUBLISH_VOLUME should be advertised")
+		})
+	}
+}
+
+func TestControllerGetNodeInfo(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.FunctionalMutableFeatureGate, features.DiskNodeInfoFromController, true)
+
+	ctrl := gomock.NewController(t)
+	ecs := cloud.NewMockECSv2Interface(ctrl)
+	ecs.EXPECT().DescribeInstancesWithContext(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(describeInstances(testInstanceID, testZone, testInstanceType, false), nil)
+	ecs.EXPECT().DescribeInstanceTypesWithContext(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(describeInstanceTypes(testInstanceType, 17, 0), nil)
+	expectAvailableDiskTypes(ecs)
+	ecs.EXPECT().DescribeDisksWithContext(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(describeDisks("d-system"), nil)
+
+	cs := &controllerServer{nodeInfo: NewNodeInfoResolver(ecs, nil, testRegion)}
+	resp, err := cs.ControllerGetNodeInfo(t.Context(), &csi.ControllerGetNodeInfoRequest{NodeId: testInstanceID})
+	require.NoError(t, err)
+	assert.EqualValues(t, 17, resp.MaxVolumesPerNode)
+	assert.Len(t, resp.PublishedVolumes, 1)
+}
+
+func TestControllerGetNodeInfoDisabled(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.FunctionalMutableFeatureGate, features.DiskNodeInfoFromController, false)
+
+	// The resolver is not configured: the call must not reach it.
+	cs := &controllerServer{}
+	_, err := cs.ControllerGetNodeInfo(t.Context(), &csi.ControllerGetNodeInfoRequest{NodeId: testInstanceID})
+	require.Error(t, err)
+	assert.Equal(t, codes.Unimplemented, status.Code(err))
 }

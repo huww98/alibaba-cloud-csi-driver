@@ -73,6 +73,29 @@ const (
 	// the behavior is byte-identical to before (no extra API call).
 	DiskHighDensityMode featuregate.Feature = "DiskHighDensityMode"
 
+	// Report the topology and the volume attachment limit of a node from the
+	// controller through ControllerGetNodeInfo, instead of from the node itself
+	// (KEP-6011). The node then needs no cloud API credentials to register
+	// itself, only the instance metadata service for its identity.
+	//
+	// Enable this at the controller first, wait for the rollout to finish, then
+	// enable this at the nodes: a node that reports itself through the controller
+	// cannot be registered into CSINode until the controller answers
+	// ControllerGetNodeInfo, so volumes cannot be attached to it. Disable in the
+	// reverse order. Kubelet's own CSIControllerGetNodeInfo gate is required as
+	// well: only then does it set the controller_get_node_info request flag.
+	//
+	// The gate applies per node pool, so a cluster can enable the flow for one
+	// pool at a time after the controller is rolled out.
+	//
+	// The supported disk types are reported as topology too, so external-attacher
+	// turns them into the node labels that CreateVolume and PV node affinity rely
+	// on. They are only refreshed when the driver re-registers with the node,
+	// like all topology. The centralized labeler (deploy.labeler) provides the
+	// same data for clusters without this gate and must not be deployed together
+	// with it.
+	DiskNodeInfoFromController featuregate.Feature = "DiskNodeInfoFromController"
+
 	// Enable FUSE fd passing for libfuse3-based clients.
 	// When enabled, supported drivers (e.g., ossfs2) will use fd-passing protocol
 	// where the client performs the kernel mount and passes the FUSE fd to the server.
@@ -126,6 +149,7 @@ var (
 		EnableVolumeGroupSnapshots: {Default: false, PreRelease: featuregate.Alpha},
 		EnableDeleteAutoSnapshots:  {Default: false, PreRelease: featuregate.Alpha},
 		DiskHighDensityMode:        {Default: false, PreRelease: featuregate.Alpha},
+		DiskNodeInfoFromController: {Default: false, PreRelease: featuregate.Alpha},
 	}
 
 	defaultOSSFeatureGate = map[featuregate.Feature]featuregate.FeatureSpec{

@@ -268,6 +268,15 @@ func (ns *nodeServer) NodeGetCapabilities(ctx context.Context, req *csi.NodeGetC
 	if GlobalConfigVar.MetricEnable {
 		nodeSvcCap = []*csi.NodeServiceCapability{nscap, nscap2, nscap3}
 	}
+	if features.FunctionalMutableFeatureGate.Enabled(features.DiskNodeInfoFromController) {
+		nodeSvcCap = append(nodeSvcCap, &csi.NodeServiceCapability{
+			Type: &csi.NodeServiceCapability_Rpc{
+				Rpc: &csi.NodeServiceCapability_RPC{
+					Type: csi.NodeServiceCapability_RPC_NODE_INFO_FROM_CONTROLLER,
+				},
+			},
+		})
+	}
 
 	return &csi.NodeGetCapabilitiesResponse{
 		Capabilities: nodeSvcCap,
@@ -828,57 +837,74 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
-func (ns *nodeServer) patchNodeInfo(ctx context.Context, m metadata.MetadataProvider, node *v1.Node, maxVolumesNum int) error {
-	var diskTypes []string
-	if !GlobalConfigVar.DiskAllowAllType {
-		machineKind, err := m.MachineKind()
-		if err != nil && !errors.Is(err, metadata.ErrUnknownMetadataKey) {
-			return status.Errorf(codes.Internal, "cannot determine current machine kind: %v", err)
-		}
-		// If it's a Lingjun node, report configured supported types
-		if machineKind == metadata.MachineKindLingjun {
-			klog.InfoS("lingjun node detected")
-			ebsCategory := os.Getenv("EBS_CATEGORY_LINGJUN_SUPPORTED")
-			// Prefer values parsed from env
-			diskTypes = ParseLingjunNodeDiskTypes(ebsCategory)
-			klog.Infof("NodeGetInfo: Lingjun node detected, supported disk types: %v", diskTypes)
-		} else {
-			// Non-Lingjun: query ECS API for supported types
-			instanceType := metadata.MustGet(m, metadata.InstanceType)
-			zoneID := metadata.MustGet(m, metadata.ZoneID)
-			regionID := metadata.MustGet(m, metadata.RegionID)
-			diskTypes, err = GetAvailableDiskTypes(ctx, ns.ecsV2, instanceType, zoneID, regionID)
-			if err != nil {
-				if hasDiskTypeLabel(node) {
-					klog.ErrorS(err, "NodeGetInfo: failed to get available disk types, will use existing config.")
-				} else {
-					return fmt.Errorf(
-						"failed to get available disk types: %w. "+
-							"You may add labels like node.csi.alibabacloud.com/disktype.cloud_essd=available to node manually", err)
-				}
-			} else {
-				klog.Infof("NodeGetInfo: Supported disk types: %v", diskTypes)
-			}
-		}
-	} else if GlobalConfigVar.DiskAllowAllType {
+// resolveDiskTypes returns the disk categories the node supports. They are only
+// reported in the topology: kubelet turns the segments into node labels when it
+// registers the driver, and external-attacher does the same in the
+// controller-side flow, which is what CreateVolume and PV node affinity read.
+func (ns *nodeServer) resolveDiskTypes(ctx context.Context, m metadata.MetadataProvider, node *v1.Node) ([]string, error) {
+	if GlobalConfigVar.DiskAllowAllType {
 		klog.Warning("NodeGetInfo: DISK_ALLOW_ALL_TYPE is set, you need to ensure the EBS disk type is compatible with the ECS instance type yourself!")
+		return nil, nil
 	}
 
-	patch := patchForNode(node, maxVolumesNum, diskTypes)
-	if patch != nil {
-		_, err := GlobalConfigVar.ClientSet.CoreV1().Nodes().Patch(ctx, node.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to update node: %w", err)
-		}
-		klog.Infof("NodeGetInfo: node updated")
-	} else {
-		klog.Info("NodeGetInfo: no need to update node")
+	machineKind, err := m.MachineKind()
+	if err != nil && !errors.Is(err, metadata.ErrUnknownMetadataKey) {
+		return nil, status.Errorf(codes.Internal, "cannot determine current machine kind: %v", err)
 	}
+	// If it's a Lingjun node, report configured supported types
+	if machineKind == metadata.MachineKindLingjun {
+		klog.InfoS("lingjun node detected")
+		ebsCategory := os.Getenv("EBS_CATEGORY_LINGJUN_SUPPORTED")
+		// Prefer values parsed from env
+		diskTypes := ParseLingjunNodeDiskTypes(ebsCategory)
+		klog.Infof("NodeGetInfo: Lingjun node detected, supported disk types: %v", diskTypes)
+		return diskTypes, nil
+	}
+
+	// Non-Lingjun: query ECS API for supported types
+	instanceType := metadata.MustGet(m, metadata.InstanceType)
+	zoneID := metadata.MustGet(m, metadata.ZoneID)
+	regionID := metadata.MustGet(m, metadata.RegionID)
+	diskTypes, err := GetAvailableDiskTypes(ctx, ns.ecsV2, instanceType, zoneID, regionID)
+	if err != nil {
+		if !hasDiskTypeLabel(node) {
+			return nil, fmt.Errorf(
+				"failed to get available disk types: %w. "+
+					"You may add labels like node.csi.alibabacloud.com/disktype.cloud_essd=available to node manually", err)
+		}
+		klog.ErrorS(err, "NodeGetInfo: failed to get available disk types, will use existing config.")
+		return diskTypesFromLabels(node), nil
+	}
+	klog.Infof("NodeGetInfo: Supported disk types: %v", diskTypes)
+	return diskTypes, nil
+}
+
+func (ns *nodeServer) patchNodeInfo(ctx context.Context, node *v1.Node, maxVolumesNum int) error {
+	patch := BuildNodePatch(node, maxVolumesNum, nil, NodeDiskCountAnnotation)
+	if patch == nil {
+		klog.Info("NodeGetInfo: no need to update node")
+		return nil
+	}
+	if _, err := GlobalConfigVar.ClientSet.CoreV1().Nodes().Patch(ctx, node.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("failed to update node: %w", err)
+	}
+	klog.Infof("NodeGetInfo: node updated")
 	return nil
 }
 
 func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
 	logger := klog.FromContext(ctx)
+
+	// Report only the node id: the controller reports the topology and the volume
+	// limit, see ControllerGetNodeInfo. The id comes from the instance metadata
+	// service and needs no credentials, and the node must not patch itself.
+	//
+	// Kubelet sets the flag only after seeing NODE_INFO_FROM_CONTROLLER, so it is
+	// ignored while the gate is off, like a driver that predates the field.
+	if req.GetControllerGetNodeInfo() && features.FunctionalMutableFeatureGate.Enabled(features.DiskNodeInfoFromController) {
+		logger.V(2).Info("NodeGetInfo: topology and volume limit are reported by the controller")
+		return &csi.NodeGetInfoResponse{NodeId: ns.NodeID}, nil
+	}
 
 	maxVolumesNum, err := parseVolumeCountEnv()
 	if err != nil {
@@ -901,6 +927,7 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 	zoneID := metadata.MustGet(m, metadata.ZoneID)
 	instanceID := metadata.MustGet(m, metadata.InstanceID)
 
+	var diskTypes []string
 	if ns.useLabeler {
 		// The labeler has already provisioned max-disk annotation on the node.
 		// Skip all OpenAPI calls below (DescribeInstance/Disks/AvailableResource).
@@ -912,6 +939,7 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
+		diskTypes = diskTypesFromLabels(node)
 		logger.V(2).Info("using labeler annotation for maxVolumes, skipping all OpenAPI calls", "maxVolumes", maxVolumesNum)
 	} else if maxVolumesNum == 0 {
 		quantity, err := metadata.EffectiveDiskQuantity(m)
@@ -938,21 +966,16 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 				return nil, status.Errorf(codes.Internal, "failed to get current node: %v", err)
 			}
 		}
-		if err := ns.patchNodeInfo(ctx, m, node, maxVolumesNum); err != nil {
+		diskTypes, err = ns.resolveDiskTypes(ctx, m, node)
+		if err != nil {
+			return nil, err
+		}
+		if err := ns.patchNodeInfo(ctx, node, maxVolumesNum); err != nil {
 			return nil, err
 		}
 	}
 
-	segments := map[string]string{
-		common.ECSInstanceIDTopologyKey: instanceID,
-		// TopologyZoneKey key is always defined for existing persistent volumes
-		TopologyZoneKey:         zoneID,
-		RegionalDiskTopologyKey: regionID,
-	}
-	if !GlobalConfigVar.PrivateTopologyKey {
-		segments[v1.LabelTopologyZone] = zoneID
-	}
-
+	info := &NodeInfo{ZoneID: zoneID, DiskTypes: diskTypes}
 	kind, err := m.MachineKind()
 	if err != nil && !errors.Is(err, metadata.ErrUnknownMetadataKey) {
 		return nil, status.Errorf(codes.Internal, "cannot determine current machine kind: %v", err)
@@ -962,24 +985,23 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to get LingJun HPN zone: %v", err)
 		}
-		segments[metadata.LingjunWorkerLabel] = "true"
-		if hpnZone != "" {
-			segments[metadata.LingjunHpnZoneLabel] = hpnZone
-		}
+		info.Lingjun = true
+		info.HpnZone = hpnZone
 	}
+	topology := nodeTopology(regionID, instanceID, info)
 
 	// disable disk allocation when maxVolumesNum is 0
 	// events:
 	// Warning  ProvisioningFailed  diskplugin.csi.alibabacloud.com_csi-provisioner
 	// failed to provision volume with StorageClass "alicloud-disk-essd": error generating accessibility requirements: no available topology found
 	if maxVolumesNum == 0 {
-		segments = map[string]string{}
+		topology.Segments = nil
 	}
 
 	return &csi.NodeGetInfoResponse{
 		NodeId:             ns.NodeID,
 		MaxVolumesPerNode:  int64(maxVolumesNum),
-		AccessibleTopology: &csi.Topology{Segments: segments},
+		AccessibleTopology: topology,
 	}, nil
 }
 

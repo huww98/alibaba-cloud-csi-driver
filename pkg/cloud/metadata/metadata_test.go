@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -445,14 +446,13 @@ func TestEffectiveDiskQuantity(t *testing.T) {
 	}
 }
 
-type fakeMiddleware map[MetadataKey]any
+// fakeMiddleware is the static provider, used to test the chain in isolation.
+type fakeMiddleware = StaticMetadata
 
-func (m fakeMiddleware) GetAny(_ *mcontext, key MetadataKey) (any, error) {
-	if v, ok := m[key]; ok {
-		return v, nil
-	}
-	return nil, ErrUnknownMetadataKey
-}
+// failingProvider answers every key with a fixed error.
+type failingProvider struct{ err error }
+
+func (p failingProvider) GetAny(*mcontext, MetadataKey) (any, error) { return nil, p.err }
 
 type noopFetcher struct{}
 
@@ -501,4 +501,52 @@ func TestParallelImmutableProvider(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestMultiNotFound(t *testing.T) {
+	notFound := fmt.Errorf("%w: instance i-1", ErrInstanceNotFound)
+	throttled := errors.New("throttled")
+	ctx := testMContext(t)
+
+	testcases := []struct {
+		name      string
+		providers []middleware
+		wantErr   error
+		wantMsg   string
+	}{
+		{
+			name:      "nobody knows the key",
+			providers: []middleware{failingProvider{ErrUnknownMetadataKey}},
+			wantErr:   ErrUnknownMetadataKey,
+		},
+		{
+			name:      "every provider reports the instance missing",
+			providers: []middleware{failingProvider{notFound}, failingProvider{ErrUnknownMetadataKey}, failingProvider{notFound}},
+			wantErr:   ErrInstanceNotFound,
+		},
+		{
+			name:      "one provider failed for another reason",
+			providers: []middleware{failingProvider{notFound}, failingProvider{throttled}},
+			wantMsg:   "throttled",
+		},
+		{
+			name:      "a provider knows the value",
+			providers: []middleware{failingProvider{notFound}, StaticMetadata{InstanceID: "i-1"}},
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := multi(tc.providers).GetAny(ctx, InstanceID)
+			if tc.wantErr != nil || tc.wantMsg != "" {
+				require.Error(t, err)
+				if tc.wantErr != nil {
+					assert.ErrorIs(t, err, tc.wantErr)
+				}
+				assert.Contains(t, err.Error(), tc.wantMsg)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "i-1", v)
+		})
+	}
 }

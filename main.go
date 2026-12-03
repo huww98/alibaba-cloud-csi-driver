@@ -333,7 +333,7 @@ func main() {
 			case TypePluginOSS:
 				driver = oss.NewServers(endpoint, meta, serviceType, csiCfg, k8sVersion, *mountProxySock)
 			case TypePluginDISK:
-				driver = disk.NewServers(meta, ecsClient, endpoint, serviceType, csiCfg, *useLabeler)
+				driver = disk.NewServers(meta, ecsClient, efloClient, endpoint, serviceType, csiCfg, *useLabeler)
 			case TypePluginCPFS:
 				klog.Fatalf("%s is no longer supported, please switch to %s if you are using CPFS 2.0 protocol server", TypePluginCPFS, TypePluginNAS)
 			case TypePluginENS:
