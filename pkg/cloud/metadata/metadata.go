@@ -115,7 +115,12 @@ func (p inferMachineKind) GetAny(ctx *mcontext, key MetadataKey) (any, error) {
 	return v, err
 }
 
+// ErrUnknownMetadataKey means no provider has a value for the key.
 var ErrUnknownMetadataKey = errors.New("unknown metadata key")
+
+// ErrInstanceNotFound means the described instance does not exist, as opposed to
+// a transient or configuration error.
+var ErrInstanceNotFound = errors.New("instance not found")
 
 const DISABLE_IMDS_ENV = "ALIBABA_CLOUD_NO_ECS_METADATA"
 const KUBE_NODE_NAME_ENV = "KUBE_NODE_NAME"
@@ -448,8 +453,13 @@ func (m *Metadata) EnableEFLO(efloClient cloud.EFLOInterface) {
 
 type multi []middleware
 
+// GetAny asks the providers in order. A provider that does not know the resource
+// (ErrInstanceNotFound) is not a failure: like ErrUnknownMetadataKey it makes
+// room for the next provider, but if every provider reported it missing, the
+// resource does not exist and the caller gets ErrInstanceNotFound.
 func (m multi) GetAny(ctx *mcontext, key MetadataKey) (any, error) {
-	errors := []error{}
+	var errs []error
+	notFound := false
 	for _, p := range m {
 		v, err := p.GetAny(ctx, key)
 		if err == nil {
@@ -458,15 +468,23 @@ func (m multi) GetAny(ctx *mcontext, key MetadataKey) (any, error) {
 		if err == ErrUnknownMetadataKey {
 			continue
 		}
+		if errors.Is(err, ErrInstanceNotFound) {
+			notFound = true
+			continue
+		}
 		// print a warning if we failed to get a value,
 		// because the error is hidden if other providers succeed
 		ctx.logger.Error(err, "metadata provider failed", "key", key)
-		errors = append(errors, err)
+		errs = append(errs, err)
 	}
-	if len(errors) == 0 {
+	switch {
+	case len(errs) > 0:
+		return nil, utilerrors.NewAggregate(errs)
+	case notFound:
+		return nil, ErrInstanceNotFound
+	default:
 		return nil, ErrUnknownMetadataKey
 	}
-	return nil, utilerrors.NewAggregate(errors)
 }
 
 type empty struct{}

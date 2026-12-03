@@ -64,6 +64,8 @@ type controllerServer struct {
 	clientSet      kubernetes.Interface
 	snapshotWaiter waitstatus.StatusWaiter[ecs.Snapshot]
 	modify         ModifyServer
+	// nodeInfo answers ControllerGetNodeInfo, the controller-side flow of KEP-6011.
+	nodeInfo *NodeInfoResolver
 	common.GenericControllerServer
 }
 
@@ -111,13 +113,14 @@ func newSnapshotStatusWaiter() waitstatus.StatusWaiter[ecs.Snapshot] {
 }
 
 // NewControllerServer is to create controller server
-func NewControllerServer(csiCfg utils.Config, ecs cloud.ECSInterface, ecsV2 cloud.ECSv2Interface, m metadata.MetadataProvider) csi.ControllerServer {
+func NewControllerServer(csiCfg utils.Config, ecs cloud.ECSInterface, ecsV2 cloud.ECSv2Interface, eflo cloud.EFLOInterface, m metadata.MetadataProvider) csi.ControllerServer {
 	waiter, batcher := newBatcher(false)
 	c := &controllerServer{
 		recorder:  utils.NewEventRecorder(utils.EventComponentController),
 		meta:      m,
 		ecs:       ecs,
 		clientSet: GlobalConfigVar.ClientSet,
+		nodeInfo:  NewNodeInfoResolver(ecsV2, eflo, metadata.MustGet(m, metadata.RegionID)),
 		ad: DiskAttachDetach{
 			ecs:     ecs,
 			waiter:  waiter,
@@ -153,16 +156,30 @@ func NewControllerServer(csiCfg utils.Config, ecs cloud.ECSInterface, ecsV2 clou
 }
 
 func (cs *controllerServer) ControllerGetCapabilities(ctx context.Context, req *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
+	rpcs := []csi.ControllerServiceCapability_RPC_Type{
+		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
+		csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
+		csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS,
+		csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
+		csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
+	}
+	if features.FunctionalMutableFeatureGate.Enabled(features.DiskNodeInfoFromController) {
+		rpcs = append(rpcs, csi.ControllerServiceCapability_RPC_GET_NODE_INFO)
+	}
 	return &csi.ControllerGetCapabilitiesResponse{
-		Capabilities: common.ControllerRPCCapabilities(
-			csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
-			csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
-			csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
-			csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS,
-			csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
-			csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
-		),
+		Capabilities: common.ControllerRPCCapabilities(rpcs...),
 	}, nil
+}
+
+// ControllerGetNodeInfo reports the topology, the volume attachment limit and the
+// attached volumes of a node, so that the node does not need cloud API
+// credentials to register itself (KEP-6011).
+func (cs *controllerServer) ControllerGetNodeInfo(ctx context.Context, req *csi.ControllerGetNodeInfoRequest) (*csi.ControllerGetNodeInfoResponse, error) {
+	if !features.FunctionalMutableFeatureGate.Enabled(features.DiskNodeInfoFromController) {
+		return nil, status.Errorf(codes.Unimplemented, "ControllerGetNodeInfo is disabled by the %s feature gate", features.DiskNodeInfoFromController)
+	}
+	return cs.nodeInfo.GetNodeInfo(ctx, req.GetNodeId())
 }
 
 // provisioner: create/delete disk

@@ -107,6 +107,9 @@ spec:
             - --substrate-state-dir=/csi/substrate.csi.alibabacloud.com/substrate-state
 {{- end }}
 {{- if $nodePool.deploy.labeler.enabled }}
+{{- if contains "DiskNodeInfoFromController=true" $nodePool.deploy.featureGates }}
+{{- fail "deploy.labeler is mutually exclusive with the DiskNodeInfoFromController feature gate" }}
+{{- end }}
             - --use-labeler=true
 {{- end }}
 {{- if $nodePool.deploy.featureGates }}

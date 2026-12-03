@@ -24,7 +24,6 @@ import (
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud"
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud/metadata"
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/disk"
-	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/utils/ttlcache"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -38,12 +37,11 @@ import (
 )
 
 const (
-	defaultLockName        = "metadata-labeler-alibabacloud-csi-driver"
-	defaultNumWorkers      = 10
-	defaultLeaseDuration   = 30 * time.Second
-	defaultRenewDeadline   = 20 * time.Second
-	defaultRetryPeriod     = 5 * time.Second
-	defaultInstanceTypeTTL = 24 * time.Hour
+	defaultLockName      = "metadata-labeler-alibabacloud-csi-driver"
+	defaultNumWorkers    = 10
+	defaultLeaseDuration = 30 * time.Second
+	defaultRenewDeadline = 20 * time.Second
+	defaultRetryPeriod   = 5 * time.Second
 )
 
 // nodeLabelKeys is the set of label keys that must be retained in the informer
@@ -166,15 +164,13 @@ func runOnce(ctx context.Context, client kubernetes.Interface, ecsClient cloud.E
 	defer queue.ShutDown()
 
 	r := &Reconciler{
-		Client:            client,
-		ECS:               ecsClient,
-		EFLO:              efloClient,
-		RegionID:          regionID,
-		NodeLister:        nodeInformer.Lister(),
-		Queue:             queue,
-		instanceTypeCache: ttlcache.NewTTLCache[string, diskQuantities](defaultInstanceTypeTTL),
-		nodeTypeCache:     ttlcache.NewTTLCache[string, int32](defaultInstanceTypeTTL),
-		diskTypesCache:    ttlcache.NewTTLCache[diskTypeCacheKey, []string](defaultInstanceTypeTTL),
+		Client:     client,
+		ECS:        ecsClient,
+		EFLO:       efloClient,
+		RegionID:   regionID,
+		NodeLister: nodeInformer.Lister(),
+		Queue:      queue,
+		Resolver:   disk.NewNodeInfoResolver(ecsClient, efloClient, regionID),
 	}
 
 	_, err := nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{

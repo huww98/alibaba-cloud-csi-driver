@@ -291,6 +291,12 @@ spec:
             - --kube-api-burst=2000
             - --worker-threads=1200
             - --timeout=30s
+            # The node reports its topology and volume limit through
+            # ControllerGetNodeInfo (KEP-6011) when the DiskNodeInfoFromController
+            # feature gate is enabled there.
+            # TODO: requires an images.externalAttacher.tag with
+            # CSIControllerGetNodeInfo, v4.12.0-aliyun exits on unknown gates.
+            - --feature-gates=CSIControllerGetNodeInfo=true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -11,6 +11,7 @@ import (
 type efloNodeMetadata struct {
 	nodeType string // empty string means "no nodeType" (some LingJun instances)
 	hpnZone  string
+	zoneID   string
 }
 
 func (m *efloNodeMetadata) GetAny(_ *mcontext, key MetadataKey) (any, error) {
@@ -19,11 +20,18 @@ func (m *efloNodeMetadata) GetAny(_ *mcontext, key MetadataKey) (any, error) {
 		return m.nodeType, nil
 	case LingjunHpnZone:
 		return m.hpnZone, nil
+	case ZoneID:
+		return m.zoneID, nil
 	case machineKind:
 		return MachineKindLingjun, nil
 	}
 	return nil, ErrUnknownMetadataKey
 }
+
+// efloNotFoundCode is the error code of DescribeNode for an unknown node ID,
+// whatever its format. ECS needs no such code: DescribeInstances reports an
+// unknown instance as an empty result.
+const efloNotFoundCode = "RESOURCE_NOT_FOUND"
 
 // EfloNodeFetcher calls DescribeNode to get nodeType
 type EfloNodeFetcher struct {
@@ -35,7 +43,7 @@ func (f *EfloNodeFetcher) ID() fetcherID { return efloNodeFetcherID }
 
 func (f *EfloNodeFetcher) FetchFor(ctx *mcontext, key MetadataKey) (middleware, error) {
 	switch key {
-	case LingjunNodeType, LingjunHpnZone, machineKind:
+	case LingjunNodeType, LingjunHpnZone, ZoneID, machineKind:
 	default:
 		return nil, ErrUnknownMetadataKey
 	}
@@ -54,6 +62,9 @@ func (f *EfloNodeFetcher) FetchFor(ctx *mcontext, key MetadataKey) (middleware, 
 	}
 	resp, err := f.efloClient.DescribeNode(req)
 	if err != nil {
+		if cloud.ErrorCodeV2(err) == efloNotFoundCode {
+			return nil, fmt.Errorf("%w: node %s", ErrInstanceNotFound, instanceId)
+		}
 		return nil, fmt.Errorf("DescribeNode failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
@@ -61,9 +72,10 @@ func (f *EfloNodeFetcher) FetchFor(ctx *mcontext, key MetadataKey) (middleware, 
 	}
 	nodeType := ptr.Deref(resp.Body.NodeType, "")
 	hpnZone := ptr.Deref(resp.Body.HpnZone, "")
-	ctx.logger.V(1).Info("EFLO DescribeNode", "nodeType", nodeType, "hpnZone", hpnZone, "requestID", ptr.Deref(resp.Body.RequestId, ""))
+	zoneID := ptr.Deref(resp.Body.ZoneId, "")
+	ctx.logger.V(1).Info("EFLO DescribeNode", "nodeType", nodeType, "hpnZone", hpnZone, "zoneID", zoneID, "requestID", ptr.Deref(resp.Body.RequestId, ""))
 
-	return newImmutable(&efloNodeMetadata{nodeType: nodeType, hpnZone: hpnZone}, "EFLO-Node"), nil
+	return newImmutable(&efloNodeMetadata{nodeType: nodeType, hpnZone: hpnZone, zoneID: zoneID}, "EFLO-Node"), nil
 }
 
 type efloNodeTypeMetadata struct {

@@ -43,7 +43,9 @@ func NewOpenAPIMetadata(ctx context.Context, c cloud.ECSv2Interface, instanceId 
 			return &OpenAPIMetadata{instance: i}, nil
 		}
 	}
-	return nil, fmt.Errorf("instance %s not found in response", instanceId)
+	// DescribeInstances reports an unknown instance ID as an empty result, not as
+	// an error, so this is the not-found signal of ECS.
+	return nil, fmt.Errorf("%w: instance %s is missing in the response", ErrInstanceNotFound, instanceId)
 }
 
 func (m *OpenAPIMetadata) get(key MetadataKey) *string {

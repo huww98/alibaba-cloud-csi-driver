@@ -31,7 +31,9 @@ import (
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud"
 	"github.com/kubernetes-sigs/alibaba-cloud-csi-driver/pkg/cloud/metadata"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -361,36 +363,98 @@ func TestGetAvailableDiskTypes(t *testing.T) {
 	}
 }
 
-func TestPatchForNode(t *testing.T) {
+func TestCollectManagedVolumes(t *testing.T) {
+	node := &corev1.Node{
+		Status: corev1.NodeStatus{
+			VolumesInUse: []corev1.UniqueVolumeName{
+				"kubernetes.io/csi/diskplugin.csi.alibabacloud.com^d-bp1in1",
+				"kubernetes.io/csi/other.csi.k8s.io^d-bp1in2",
+				"kubernetes.io/other/foo",
+			},
+			VolumesAttached: []corev1.AttachedVolume{
+				{Name: "kubernetes.io/csi/diskplugin.csi.alibabacloud.com^d-bp1at1"},
+				{Name: "kubernetes.io/csi/other.csi.k8s.io^d-bp1at2"},
+			},
+		},
+	}
+	managed := CollectManagedVolumes(node)
+	assert.True(t, managed.Has("d-bp1in1"))
+	assert.True(t, managed.Has("d-bp1at1"))
+	assert.False(t, managed.Has("d-bp1in2"))
+	assert.False(t, managed.Has("d-bp1at2"))
+	assert.Equal(t, 2, managed.Len())
+}
+
+func TestBuildNodePatch(t *testing.T) {
+	t.Run("no-op when up to date", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{MaxDiskAnnotation: "8"},
+				Labels: map[string]string{
+					NodeDiskTypeLabelPrefix + "cloud_essd": "available",
+				},
+			},
+		}
+		got := BuildNodePatch(node, 8, []string{"cloud_essd"}, MaxDiskAnnotation)
+		assert.Nil(t, got)
+	})
+
+	t.Run("patch when missing", func(t *testing.T) {
+		node := &corev1.Node{}
+		got := BuildNodePatch(node, 5, []string{"cloud_essd", "cloud_ssd"}, MaxDiskAnnotation)
+		require.NotNil(t, got)
+		require.JSONEq(t, `{
+			"metadata": {
+				"annotations": {"node.csi.alibabacloud.com/max-disk": "5"},
+				"labels": {"node.csi.alibabacloud.com/disktype.cloud_essd": "available", "node.csi.alibabacloud.com/disktype.cloud_ssd": "available"}
+			}
+		}`, string(got))
+	})
+
+	t.Run("patch when annotation mismatch", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{MaxDiskAnnotation: "3"},
+				Labels: map[string]string{
+					NodeDiskTypeLabelPrefix + "cloud_essd": "available",
+				},
+			},
+		}
+		got := BuildNodePatch(node, 8, []string{"cloud_essd"}, MaxDiskAnnotation)
+		require.NotNil(t, got)
+	})
+}
+
+func TestBuildNodePatchNoDiskTypes(t *testing.T) {
+	node := &corev1.Node{}
+	patch := BuildNodePatch(node, 5, nil, NodeDiskCountAnnotation)
+	require.JSONEq(t, `{
+		"metadata": {"annotations": {"node.csi.alibabacloud.com/allocatable-disk": "5"}}
+	}`, string(patch))
+}
+
+func TestBuildNodePatchDiskCount(t *testing.T) {
 	t.Setenv(kubeNodeName, "test-node")
 
 	node := testNode()
 	clientset := fake.NewSimpleClientset(node)
 
-	patch := patchForNode(node, 16, []string{"cloud_efficiency", "cloud_ssd"})
+	// The disk types are reported as topology, so this only patches the count.
+	patch := BuildNodePatch(node, 16, nil, NodeDiskCountAnnotation)
 	node, err := clientset.CoreV1().Nodes().Patch(context.Background(), "test-node", types.StrategicMergePatchType, patch, v1.PatchOptions{})
 	assert.NoError(t, err)
-	assert.Equal(t, "available", node.Labels["node.csi.alibabacloud.com/disktype.cloud_efficiency"])
-	assert.Equal(t, "available", node.Labels["node.csi.alibabacloud.com/disktype.cloud_ssd"])
 	assert.Equal(t, "16", node.Annotations["node.csi.alibabacloud.com/allocatable-disk"])
+	assert.Empty(t, node.Labels)
 }
 
-func TestPatchForNodeExisting(t *testing.T) {
+func TestBuildNodePatchDiskCountExisting(t *testing.T) {
 	t.Setenv(kubeNodeName, "test-node")
 
 	node := testNode()
 	node.Annotations = map[string]string{
 		"node.csi.alibabacloud.com/allocatable-disk": "16",
 	}
-	node.Labels = map[string]string{
-		"node.csi.alibabacloud.com/disktype.cloud_efficiency": "available",
-		"node.csi.alibabacloud.com/disktype.cloud_ssd":        "available",
-	}
-	patch := patchForNode(node, 16, []string{"cloud_efficiency", "cloud_ssd"})
-	assert.Nil(t, patch)
-
-	// When we cannot get diskTypes from OpenAPI, we should not remove existing labels
-	patch = patchForNode(node, 16, nil)
+	patch := BuildNodePatch(node, 16, nil, NodeDiskCountAnnotation)
 	assert.Nil(t, patch)
 }
 

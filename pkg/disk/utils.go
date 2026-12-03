@@ -875,6 +875,17 @@ func GetAvailableDiskTypes(ctx context.Context, c cloud.ECSv2Interface, instance
 	return types, nil
 }
 
+// diskTypesFromLabels returns the disk types a node already has labels for, as
+// written by the labeler.
+func diskTypesFromLabels(node *v1.Node) []string {
+	types := getSupportedDiskTypes(node)
+	out := make([]string, 0, len(types))
+	for category := range types {
+		out = append(out, string(category))
+	}
+	return out
+}
+
 func hasDiskTypeLabel(node *v1.Node) bool {
 	for k := range node.Labels {
 		if strings.HasPrefix(k, NodeDiskTypeLabelPrefix) {
@@ -905,23 +916,20 @@ func BuildNodePatch(node *v1.Node, maxVolumes int, diskTypes []string, annotatio
 	if !need {
 		return nil
 	}
-	patch := map[string]any{
-		"metadata": map[string]any{
-			"labels": wantLabels,
-			"annotations": map[string]string{
-				annotationKey: maxStr,
-			},
+	metadata := map[string]any{
+		"annotations": map[string]string{
+			annotationKey: maxStr,
 		},
 	}
+	if len(wantLabels) > 0 {
+		metadata["labels"] = wantLabels
+	}
+	patch := map[string]any{"metadata": metadata}
 	b, err := json.Marshal(patch)
 	if err != nil {
 		klog.Fatalf("failed to marshal patch json: %v", err)
 	}
 	return b
-}
-
-func patchForNode(node *v1.Node, maxVolumesNum int, diskTypes []string) []byte {
-	return BuildNodePatch(node, maxVolumesNum, diskTypes, NodeDiskCountAnnotation)
 }
 
 func volumeCreate(attempt createAttempt, diskID string, volSizeBytes int64, volumeContext map[string]string, zoneID string, extraTopology map[string]string, contextSource *csi.VolumeContentSource) *csi.Volume {
