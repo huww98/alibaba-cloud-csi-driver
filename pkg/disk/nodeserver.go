@@ -313,8 +313,8 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	logger.V(2).Info("Starting mount", "source", sourcePath, "target", targetPath)
 
 	mkfsOptions := req.VolumeContext[MkfsOptions]
-	// Logics will be merged into runD when vfio of pvm is ready
-	if req.PublishContext["csi.alibabacloud.com/runtimeClassName"] == utils.PVMRunTimeTag {
+	switch "csi.alibabacloud.com/runtimeClassName" {
+	case utils.PVMRunTimeTag, "sandbox": // PVM and nested virtualization RunD use virtio-blk
 		logger.V(2).Info("start mount in pvm mode", "target", req.TargetPath)
 		mountFlags := req.GetVolumeCapability().GetMount().GetMountFlags()
 		pvName := utils.GetPvNameFormPodMnt(targetPath)
